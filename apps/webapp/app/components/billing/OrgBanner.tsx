@@ -9,17 +9,19 @@ import {
   useOptionalOrganization,
   useOrganization,
   useBillingLimit,
+  useCanManageBilling,
 } from "~/hooks/useOrganizations";
 import { useOptionalProject, useProject } from "~/hooks/useProject";
 import { useShowSelfServe } from "~/hooks/useShowSelfServe";
 import { useCurrentPlan } from "~/routes/_app.orgs.$organizationSlug/route";
 import { v3BillingLimitsPath, v3BillingPath, v3QueuesPath } from "~/utils/pathBuilder";
+import { ENVIRONMENT_PAUSE_SOURCE_BILLING_LIMIT } from "~/utils/environmentPauseSource";
 
 function getUpgradeResetDate(): Date {
   const nextMonth = new Date();
-  nextMonth.setUTCMonth(nextMonth.getMonth() + 1);
   nextMonth.setUTCDate(1);
   nextMonth.setUTCHours(0, 0, 0, 0);
+  nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
   return nextMonth;
 }
 
@@ -41,7 +43,7 @@ export function OrgBanner() {
     project &&
     environment &&
     environment.paused &&
-    environment.pauseSource !== "BILLING_LIMIT"
+    environment.pauseSource !== ENVIRONMENT_PAUSE_SOURCE_BILLING_LIMIT
   );
   const isArchived = !!(organization && project && environment && environment.archivedAt);
 
@@ -77,23 +79,29 @@ export function OrgBanner() {
 
 function LimitRejectedBanner() {
   const organization = useOrganization();
+  const showSelfServe = useShowSelfServe();
+  const canManageBilling = useCanManageBilling();
+  const canResolve = showSelfServe && canManageBilling;
 
   return (
     <AnimatedOrgBannerBar
       show
       variant="error"
       action={
-        <LinkButton
-          variant="danger/small"
-          leadingIconClassName="px-0"
-          to={v3BillingLimitsPath(organization)}
-        >
-          Resolve
-        </LinkButton>
+        canResolve ? (
+          <LinkButton
+            variant="danger/small"
+            leadingIconClassName="px-0"
+            to={v3BillingLimitsPath(organization)}
+          >
+            Resolve
+          </LinkButton>
+        ) : undefined
       }
     >
       <span className="font-medium">Billing limit exceeded</span> — New triggers are currently
       blocked.
+      {!canResolve ? " Contact your organization administrator to resolve this issue." : null}
     </AnimatedOrgBannerBar>
   );
 }
@@ -101,6 +109,9 @@ function LimitRejectedBanner() {
 function LimitGraceBanner() {
   const organization = useOrganization();
   const billingLimit = useBillingLimit();
+  const showSelfServe = useShowSelfServe();
+  const canManageBilling = useCanManageBilling();
+  const canResolve = showSelfServe && canManageBilling;
 
   const graceEndsAt =
     billingLimit?.isConfigured && billingLimit.limitState.status === "grace"
@@ -112,35 +123,43 @@ function LimitGraceBanner() {
       show={graceEndsAt !== null}
       variant="error"
       action={
-        <LinkButton
-          variant="danger/small"
-          leadingIconClassName="px-0"
-          to={v3BillingLimitsPath(organization)}
-        >
-          Resolve
-        </LinkButton>
+        canResolve ? (
+          <LinkButton
+            variant="danger/small"
+            leadingIconClassName="px-0"
+            to={v3BillingLimitsPath(organization)}
+          >
+            Resolve
+          </LinkButton>
+        ) : undefined
       }
     >
       <span className="font-medium">Billing limit reached</span> — Queues have been paused. New runs
       will continue to queue until <DateTime date={graceEndsAt ?? new Date()} includeTime />.
+      {!canResolve ? " Contact your organization administrator to resolve this issue." : null}
     </AnimatedOrgBannerBar>
   );
 }
 
 function NoLimitConfiguredBanner() {
   const organization = useOrganization();
+  const canManageBilling = useCanManageBilling();
 
   return (
     <AnimatedOrgBannerBar
       show
       variant="warning"
       action={
-        <LinkButton variant="tertiary/small" to={v3BillingLimitsPath(organization)}>
-          Configure billing limit
-        </LinkButton>
+        canManageBilling ? (
+          <LinkButton variant="tertiary/small" to={v3BillingLimitsPath(organization)}>
+            Configure billing limit
+          </LinkButton>
+        ) : undefined
       }
     >
-      Protect your organization from unexpected usage spikes.
+      {canManageBilling
+        ? "Protect your organization from unexpected usage spikes."
+        : "Billing limits are not configured for this organization. Contact an organization administrator to configure them."}
     </AnimatedOrgBannerBar>
   );
 }

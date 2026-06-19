@@ -10,6 +10,8 @@ import { OrganizationsPresenter } from "~/presenters/OrganizationsPresenter.serv
 import { RegionsPresenter, type Region } from "~/presenters/v3/RegionsPresenter.server";
 import { getImpersonationId } from "~/services/impersonation.server";
 import { getCachedUsage, getBillingLimit, getCurrentPlan } from "~/services/platform.v3.server";
+import { rbac } from "~/services/rbac.server";
+import { canManageBilling } from "~/services/routeBuilders/permissions.server";
 import { requireUser } from "~/services/session.server";
 import { telemetry } from "~/services/telemetry.server";
 import { organizationPath } from "~/utils/pathBuilder";
@@ -90,14 +92,20 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   // Using the 1st day of next month means we get the usage for the current month
   // and the cache key for getCachedUsage is stable over the month
   const firstDayOfNextMonth = new Date();
-  firstDayOfNextMonth.setUTCMonth(firstDayOfNextMonth.getUTCMonth() + 1);
   firstDayOfNextMonth.setUTCDate(1);
   firstDayOfNextMonth.setUTCHours(0, 0, 0, 0);
+  firstDayOfNextMonth.setUTCMonth(firstDayOfNextMonth.getUTCMonth() + 1);
 
   const shouldLoadRegions =
     !!projectParam && !!environment && environment.type !== "DEVELOPMENT";
 
-  const [plan, usage, billingLimit, customDashboards, regions] = await Promise.all([
+  const [sessionAuth, plan, usage, billingLimit, customDashboards, regions] = await Promise.all([
+    rbac
+      .authenticateSession(request, {
+        userId: user.id,
+        organizationId: organization.id,
+      })
+      .catch(() => ({ ok: false as const, reason: "unauthorized" as const })),
     getCurrentPlan(organization.id),
     getCachedUsage(organization.id, { from: firstDayOfMonth, to: firstDayOfNextMonth }),
     getBillingLimit(organization.id),
@@ -117,6 +125,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
           .catch(() => [] as Region[])
       : Promise.resolve([] as Region[]),
   ]);
+  const userCanManageBilling = sessionAuth.ok ? canManageBilling(sessionAuth.ability) : false;
 
   let hasExceededFreeTier = false;
   let usagePercentage = 0;
@@ -173,6 +182,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
       limit: dashboardLimit,
     },
     widgetLimitPerDashboard,
+    canManageBilling: userCanManageBilling,
   });
 };
 
