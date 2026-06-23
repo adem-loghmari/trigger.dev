@@ -56,7 +56,10 @@ export function getTaskEventStore(): TaskEventStoreTable {
 }
 
 export class TaskEventStore {
-  constructor(private db: PrismaClient, private readReplica: PrismaReplicaClient) {}
+  constructor(
+    private db: PrismaClient,
+    private readReplica: PrismaReplicaClient
+  ) {}
 
   /**
    * Insert one record.
@@ -97,11 +100,11 @@ export class TaskEventStore {
     endCreatedAt?: Date,
     select?: TSelect,
     orderBy?: Prisma.TaskEventOrderByWithRelationInput,
-    options?: { includeDebugLogs?: boolean; limit?: number }
+    options?: { includeDebugLogs?: boolean; limit?: number; skipTimeWindow?: boolean }
   ): Promise<Prisma.TaskEventGetPayload<{ select: TSelect }>[]> {
     let finalWhere: Prisma.TaskEventWhereInput = where;
 
-    if (table === "taskEventPartitioned") {
+    if (table === "taskEventPartitioned" && !options?.skipTimeWindow) {
       // Add buffer to start and end of the range to make sure we include all events in the range.
       const end = endCreatedAt
         ? new Date(endCreatedAt.getTime() + env.TASK_EVENT_PARTITIONED_WINDOW_IN_SECONDS * 1000)

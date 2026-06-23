@@ -30,6 +30,7 @@ import { singleton } from "~/utils/singleton";
 import { DynamicFlushScheduler } from "../dynamicFlushScheduler.server";
 import { tracePubSub } from "../services/tracePubSub.server";
 import { DetailedTraceEvent, TaskEventStore, TaskEventStoreTable } from "../taskEventStore.server";
+import { clampToEmergencySpanCap } from "./emergencySpanCap.server";
 import { startActiveSpan } from "../tracer.server";
 import { startSpan } from "../tracing.server";
 import {
@@ -438,107 +439,62 @@ export class EventRepository implements IEventRepository {
         { includeDebugLogs: options?.includeDebugLogs }
       );
 
-      let preparedEvents: Array<PreparedEvent> = [];
-      let rootSpanId: string | undefined;
-      const eventsBySpanId = new Map<string, PreparedEvent>();
+      return buildTraceSummaryFromQueriedEvents(events);
+    });
+  }
 
-      for (const event of events) {
-        preparedEvents.push(prepareEvent(event));
+  public async getTraceSubtreeSummary(
+    storeTable: TaskEventStoreTable,
+    environmentId: string,
+    traceId: string,
+    anchorSpanId: string,
+    startCreatedAt: Date,
+    endCreatedAt?: Date,
+    options?: { includeDebugLogs?: boolean }
+  ): Promise<TraceSummary | undefined> {
+    return await startActiveSpan("getTraceSubtreeSummary", async () => {
+      const maxRows = clampToEmergencySpanCap(env.MAXIMUM_TRACE_SUMMARY_VIEW_COUNT);
+      const traceEventSelect = {
+        spanId: true,
+        parentId: true,
+        runId: true,
+        message: true,
+        style: true,
+        startTime: true,
+        duration: true,
+        isError: true,
+        isPartial: true,
+        isCancelled: true,
+        level: true,
+        events: true,
+        kind: true,
+        attemptNumber: true,
+      } as const;
 
-        if (!rootSpanId && !event.parentId) {
-          rootSpanId = event.spanId;
-        }
-      }
+      const { events, isTruncated, missingAnchor } = await collectTraceSubtreeEvents(
+        this.taskEventStore,
+        storeTable,
+        traceId,
+        anchorSpanId,
+        startCreatedAt,
+        endCreatedAt,
+        traceEventSelect,
+        options,
+        maxRows
+      );
 
-      for (const event of preparedEvents) {
-        const existingEvent = eventsBySpanId.get(event.spanId);
-
-        if (!existingEvent) {
-          eventsBySpanId.set(event.spanId, event);
-          continue;
-        }
-
-        // This is an invisible event, and we just want to keep the original event but concat together
-        // the event.events with the existingEvent.events
-        if (event.kind === "UNSPECIFIED") {
-          eventsBySpanId.set(event.spanId, {
-            ...existingEvent,
-            events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
-          });
-          continue;
-        }
-
-        if (event.isCancelled || !event.isPartial) {
-          const mergedEvent: PreparedEvent = {
-            ...event,
-            // Preserve style from the original partial event
-            style: existingEvent.style,
-            events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
-          };
-          eventsBySpanId.set(event.spanId, mergedEvent);
-          continue;
-        }
-      }
-
-      preparedEvents = Array.from(eventsBySpanId.values());
-
-      const spansBySpanId = new Map<string, SpanSummary>();
-
-      const spans = preparedEvents.map((event) => {
-        const overrides = getAncestorOverrides({
-          spansById: eventsBySpanId,
-          span: event,
-        });
-
-        const ancestorCancelled = overrides?.isCancelled ?? false;
-        const ancestorIsError = overrides?.isError ?? false;
-        const duration = overrides?.duration ?? event.duration;
-        const events = [...(overrides?.events ?? []), ...(event.events ?? [])];
-        const isPartial = ancestorCancelled || ancestorIsError ? false : event.isPartial;
-        const isCancelled =
-          event.isCancelled === true ? true : event.isPartial && ancestorCancelled;
-        const isError = isCancelled
-          ? false
-          : typeof overrides?.isError === "boolean"
-          ? overrides.isError
-          : event.isError;
-
-        const span = {
-          id: event.spanId,
-          parentId: event.parentId ?? undefined,
-          runId: event.runId,
-          data: {
-            message: event.message,
-            style: event.style,
-            duration,
-            isError,
-            isPartial,
-            isCancelled,
-            isDebug: event.kind === TaskEventKind.LOG,
-            startTime: getDateFromNanoseconds(event.startTime),
-            level: event.level,
-            events,
-          },
-        };
-
-        spansBySpanId.set(event.spanId, span);
-
-        return span;
-      });
-
-      if (!rootSpanId) {
+      if (missingAnchor) {
         return;
       }
 
-      const rootSpan = spansBySpanId.get(rootSpanId);
-
-      if (!rootSpan) {
+      const summary = buildTraceSummaryFromQueriedEvents(events, anchorSpanId);
+      if (!summary) {
         return;
       }
 
       return {
-        rootSpan,
-        spans,
+        ...summary,
+        isTruncated,
       };
     });
   }
@@ -560,126 +516,69 @@ export class EventRepository implements IEventRepository {
         { includeDebugLogs: options?.includeDebugLogs }
       );
 
-      let preparedEvents: Array<PreparedDetailedEvent> = [];
-      let rootSpanId: string | undefined;
-      const eventsBySpanId = new Map<string, PreparedDetailedEvent>();
+      return buildTraceDetailedSummaryFromQueriedEvents(traceId, events);
+    });
+  }
 
-      for (const event of events) {
-        preparedEvents.push(prepareDetailedEvent(event));
+  public async getTraceDetailedSubtreeSummary(
+    storeTable: TaskEventStoreTable,
+    environmentId: string,
+    traceId: string,
+    anchorSpanId: string,
+    startCreatedAt: Date,
+    endCreatedAt?: Date,
+    options?: { includeDebugLogs?: boolean }
+  ): Promise<TraceDetailedSummary | undefined> {
+    return await startActiveSpan("getTraceDetailedSubtreeSummary", async () => {
+      const maxRows = clampToEmergencySpanCap(env.MAXIMUM_TRACE_DETAILED_SUMMARY_VIEW_COUNT);
+      const detailedEventSelect = {
+        spanId: true,
+        parentId: true,
+        runId: true,
+        message: true,
+        style: true,
+        startTime: true,
+        duration: true,
+        isError: true,
+        isPartial: true,
+        isCancelled: true,
+        level: true,
+        events: true,
+        kind: true,
+        taskSlug: true,
+        properties: true,
+        attemptNumber: true,
+      } as const;
 
-        if (!rootSpanId && !event.parentId) {
-          rootSpanId = event.spanId;
-        }
-      }
+      const { events, isTruncated, missingAnchor } = await collectTraceSubtreeEvents(
+        this.taskEventStore,
+        storeTable,
+        traceId,
+        anchorSpanId,
+        startCreatedAt,
+        endCreatedAt,
+        detailedEventSelect,
+        options,
+        maxRows
+      );
 
-      for (const event of preparedEvents) {
-        const existingEvent = eventsBySpanId.get(event.spanId);
-
-        if (!existingEvent) {
-          eventsBySpanId.set(event.spanId, event);
-          continue;
-        }
-
-        // This is an invisible event, and we just want to keep the original event but concat together
-        // the event.events with the existingEvent.events
-        if (event.kind === "UNSPECIFIED") {
-          eventsBySpanId.set(event.spanId, {
-            ...existingEvent,
-            events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
-          });
-          continue;
-        }
-
-        if (event.isCancelled || !event.isPartial) {
-          // If we have a cancelled event and an existing partial event,
-          // merge them: use cancelled event data but preserve style from the partial event
-          if (event.isCancelled && existingEvent.isPartial && !existingEvent.isCancelled) {
-            const mergedEvent: PreparedDetailedEvent = {
-              ...event, // Use cancelled event as base (has correct timing, status, events)
-              // Preserve style from the original partial event
-              style: existingEvent.style,
-              events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
-            };
-            eventsBySpanId.set(event.spanId, mergedEvent);
-            continue;
-          }
-        }
-      }
-
-      preparedEvents = Array.from(eventsBySpanId.values());
-
-      if (!rootSpanId) {
+      if (missingAnchor) {
         return;
       }
 
-      // Build hierarchical structure
-      const spanDetailedSummaryMap = new Map<string, SpanDetailedSummary>();
+      const summary = buildTraceDetailedSummaryFromQueriedEvents(
+        traceId,
+        events as DetailedTraceEvent[],
+        anchorSpanId
+      );
 
-      // First pass: create all span detailed summaries
-      for (const event of preparedEvents) {
-        const overrides = getAncestorOverrides({
-          spansById: eventsBySpanId,
-          span: event,
-        });
-
-        const ancestorCancelled = overrides?.isCancelled ?? false;
-        const ancestorIsError = overrides?.isError ?? false;
-        const duration = overrides?.duration ?? event.duration;
-        const events = [...(overrides?.events ?? []), ...(event.events ?? [])];
-        const isPartial = ancestorCancelled || ancestorIsError ? false : event.isPartial;
-        const isCancelled =
-          event.isCancelled === true ? true : event.isPartial && ancestorCancelled;
-        const isError = isCancelled
-          ? false
-          : typeof overrides?.isError === "boolean"
-          ? overrides.isError
-          : event.isError;
-
-        const properties = event.properties
-          ? removePrivateProperties(event.properties as Attributes)
-          : {};
-
-        const spanDetailedSummary: SpanDetailedSummary = {
-          id: event.spanId,
-          parentId: event.parentId ?? undefined,
-          runId: event.runId,
-          data: {
-            message: event.message,
-            taskSlug: event.taskSlug ?? undefined,
-            events: events?.filter((e) => !e.name.startsWith("trigger.dev")),
-            startTime: getDateFromNanoseconds(event.startTime),
-            duration: nanosecondsToMilliseconds(duration),
-            isError,
-            isPartial,
-            isCancelled,
-            level: event.level,
-            properties,
-          },
-          children: [],
-        };
-
-        spanDetailedSummaryMap.set(event.spanId, spanDetailedSummary);
-      }
-
-      // Second pass: build parent-child relationships
-      for (const spanSummary of spanDetailedSummaryMap.values()) {
-        if (spanSummary.parentId) {
-          const parent = spanDetailedSummaryMap.get(spanSummary.parentId);
-          if (parent) {
-            parent.children.push(spanSummary);
-          }
-        }
-      }
-
-      const rootSpan = spanDetailedSummaryMap.get(rootSpanId);
-
-      if (!rootSpan) {
+      if (!summary) {
         return;
       }
 
       return {
-        traceId,
-        rootSpan,
+        ...summary,
+        isTruncated,
       };
     });
   }
@@ -1587,6 +1486,353 @@ function prepareEvent(event: QueriedEvent): PreparedEvent {
     duration: Number(event.duration),
     events: parseEventsField(event.events),
     style: parseStyleField(event.style),
+  };
+}
+
+function buildTraceSummaryFromQueriedEvents(
+  events: QueriedEvent[],
+  rootSpanId?: string
+): TraceSummary | undefined {
+  let preparedEvents: Array<PreparedEvent> = [];
+  let resolvedRootSpanId: string | undefined = rootSpanId;
+  const eventsBySpanId = new Map<string, PreparedEvent>();
+
+  for (const event of events) {
+    preparedEvents.push(prepareEvent(event));
+
+    if (!resolvedRootSpanId && !event.parentId) {
+      resolvedRootSpanId = event.spanId;
+    }
+  }
+
+  for (const event of preparedEvents) {
+    const existingEvent = eventsBySpanId.get(event.spanId);
+
+    if (!existingEvent) {
+      eventsBySpanId.set(event.spanId, event);
+      continue;
+    }
+
+    if (event.kind === "UNSPECIFIED") {
+      eventsBySpanId.set(event.spanId, {
+        ...existingEvent,
+        events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
+      });
+      continue;
+    }
+
+    if (event.isCancelled || !event.isPartial) {
+      const mergedEvent: PreparedEvent = {
+        ...event,
+        style: existingEvent.style,
+        events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
+      };
+      eventsBySpanId.set(event.spanId, mergedEvent);
+      continue;
+    }
+  }
+
+  preparedEvents = Array.from(eventsBySpanId.values());
+
+  const spansBySpanId = new Map<string, SpanSummary>();
+
+  const spans = preparedEvents.map((event) => {
+    const overrides = getAncestorOverrides({
+      spansById: eventsBySpanId,
+      span: event,
+    });
+
+    const ancestorCancelled = overrides?.isCancelled ?? false;
+    const ancestorIsError = overrides?.isError ?? false;
+    const duration = overrides?.duration ?? event.duration;
+    const spanEvents = [...(overrides?.events ?? []), ...(event.events ?? [])];
+    const isPartial = ancestorCancelled || ancestorIsError ? false : event.isPartial;
+    const isCancelled = event.isCancelled === true ? true : event.isPartial && ancestorCancelled;
+    const isError = isCancelled
+      ? false
+      : typeof overrides?.isError === "boolean"
+      ? overrides.isError
+      : event.isError;
+
+    const span = {
+      id: event.spanId,
+      parentId: event.parentId ?? undefined,
+      runId: event.runId,
+      data: {
+        message: event.message,
+        style: event.style,
+        duration,
+        isError,
+        isPartial,
+        isCancelled,
+        isDebug: event.kind === TaskEventKind.LOG,
+        startTime: getDateFromNanoseconds(event.startTime),
+        level: event.level,
+        events: spanEvents,
+      },
+    };
+
+    spansBySpanId.set(event.spanId, span);
+
+    return span;
+  });
+
+  if (!resolvedRootSpanId) {
+    return;
+  }
+
+  const rootSpan = spansBySpanId.get(resolvedRootSpanId);
+
+  if (!rootSpan) {
+    return;
+  }
+
+  return {
+    rootSpan,
+    spans,
+  };
+}
+
+async function collectTraceSubtreeEvents(
+  taskEventStore: TaskEventStore,
+  storeTable: TaskEventStoreTable,
+  traceId: string,
+  anchorSpanId: string,
+  startCreatedAt: Date,
+  endCreatedAt: Date | undefined,
+  select: Prisma.TaskEventSelect,
+  options: { includeDebugLogs?: boolean } | undefined,
+  maxRows: number
+): Promise<{
+  events: QueriedEvent[];
+  isTruncated: boolean;
+  missingAnchor: boolean;
+}> {
+  type SubtreeEvent = QueriedEvent & { parentId: string | null };
+
+  const allEvents: SubtreeEvent[] = [];
+  const collectedSpanIds = new Set<string>();
+  let isTruncated = false;
+
+  const findDescendantEvents = (where: Prisma.TaskEventWhereInput, limit?: number) =>
+    taskEventStore.findMany(
+      storeTable,
+      where,
+      startCreatedAt,
+      endCreatedAt,
+      select,
+      { startTime: "asc" },
+      {
+        includeDebugLogs: options?.includeDebugLogs,
+        limit,
+      }
+    ) as Promise<SubtreeEvent[]>;
+
+  const findAncestorEvents = (spanId: string, limit?: number) =>
+    taskEventStore.findMany(
+      storeTable,
+      { traceId, spanId },
+      startCreatedAt,
+      endCreatedAt,
+      select,
+      { startTime: "asc" },
+      {
+        includeDebugLogs: options?.includeDebugLogs,
+        limit,
+        skipTimeWindow: true,
+      }
+    ) as Promise<SubtreeEvent[]>;
+
+  const anchorEvents = await findDescendantEvents({ traceId, spanId: anchorSpanId }, maxRows);
+
+  if (anchorEvents.length === 0) {
+    return { events: [], isTruncated: false, missingAnchor: true };
+  }
+
+  if (anchorEvents.length >= maxRows) {
+    isTruncated = true;
+  }
+
+  allEvents.push(...anchorEvents);
+  collectedSpanIds.add(anchorSpanId);
+
+  let parentSpanId = anchorEvents.find((event) => event.spanId === anchorSpanId)?.parentId;
+  while (parentSpanId) {
+    if (collectedSpanIds.has(parentSpanId)) {
+      break;
+    }
+
+    if (allEvents.length >= maxRows) {
+      isTruncated = true;
+      break;
+    }
+
+    const parentEvents = await findAncestorEvents(parentSpanId, maxRows - allEvents.length);
+
+    if (parentEvents.length === 0) {
+      break;
+    }
+
+    allEvents.push(...parentEvents);
+    collectedSpanIds.add(parentSpanId);
+    parentSpanId = parentEvents.find((event) => event.spanId === parentSpanId)?.parentId ?? null;
+  }
+
+  let frontier = [anchorSpanId];
+  while (frontier.length > 0) {
+    if (allEvents.length >= maxRows) {
+      isTruncated = true;
+      break;
+    }
+
+    const remaining = maxRows - allEvents.length;
+    const childEvents = await findDescendantEvents(
+      { traceId, parentId: { in: frontier } },
+      remaining
+    );
+
+    if (childEvents.length === 0) {
+      break;
+    }
+
+    if (childEvents.length >= remaining) {
+      isTruncated = true;
+    }
+
+    allEvents.push(...childEvents);
+
+    const nextFrontier: string[] = [];
+    for (const event of childEvents) {
+      if (!collectedSpanIds.has(event.spanId)) {
+        collectedSpanIds.add(event.spanId);
+        nextFrontier.push(event.spanId);
+      }
+    }
+
+    frontier = nextFrontier;
+  }
+
+  return {
+    events: allEvents,
+    isTruncated,
+    missingAnchor: false,
+  };
+}
+
+function buildTraceDetailedSummaryFromQueriedEvents(
+  traceId: string,
+  events: DetailedTraceEvent[],
+  rootSpanId?: string
+): TraceDetailedSummary | undefined {
+  let preparedEvents: Array<PreparedDetailedEvent> = [];
+  let resolvedRootSpanId: string | undefined = rootSpanId;
+  const eventsBySpanId = new Map<string, PreparedDetailedEvent>();
+
+  for (const event of events) {
+    preparedEvents.push(prepareDetailedEvent(event));
+
+    if (!resolvedRootSpanId && !event.parentId) {
+      resolvedRootSpanId = event.spanId;
+    }
+  }
+
+  for (const event of preparedEvents) {
+    const existingEvent = eventsBySpanId.get(event.spanId);
+
+    if (!existingEvent) {
+      eventsBySpanId.set(event.spanId, event);
+      continue;
+    }
+
+    if (event.kind === "UNSPECIFIED") {
+      eventsBySpanId.set(event.spanId, {
+        ...existingEvent,
+        events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
+      });
+      continue;
+    }
+
+    if (event.isCancelled || !event.isPartial) {
+      const mergedEvent: PreparedDetailedEvent = {
+        ...event,
+        style: existingEvent.style,
+        events: [...(existingEvent.events ?? []), ...(event.events ?? [])],
+      };
+      eventsBySpanId.set(event.spanId, mergedEvent);
+      continue;
+    }
+  }
+
+  preparedEvents = Array.from(eventsBySpanId.values());
+
+  if (!resolvedRootSpanId) {
+    return;
+  }
+
+  const spanDetailedSummaryMap = new Map<string, SpanDetailedSummary>();
+
+  for (const event of preparedEvents) {
+    const overrides = getAncestorOverrides({
+      spansById: eventsBySpanId as Map<string, PreparedEvent>,
+      span: event as PreparedEvent,
+    });
+
+    const ancestorCancelled = overrides?.isCancelled ?? false;
+    const ancestorIsError = overrides?.isError ?? false;
+    const duration = overrides?.duration ?? event.duration;
+    const spanEvents = [...(overrides?.events ?? []), ...(event.events ?? [])];
+    const isPartial = ancestorCancelled || ancestorIsError ? false : event.isPartial;
+    const isCancelled = event.isCancelled === true ? true : event.isPartial && ancestorCancelled;
+    const isError = isCancelled
+      ? false
+      : typeof overrides?.isError === "boolean"
+      ? overrides.isError
+      : event.isError;
+
+    const properties = event.properties
+      ? removePrivateProperties(event.properties as Attributes)
+      : {};
+
+    const spanDetailedSummary: SpanDetailedSummary = {
+      id: event.spanId,
+      parentId: event.parentId ?? undefined,
+      runId: event.runId,
+      data: {
+        message: event.message,
+        taskSlug: event.taskSlug ?? undefined,
+        events: spanEvents?.filter((e) => !e.name.startsWith("trigger.dev")),
+        startTime: getDateFromNanoseconds(event.startTime),
+        duration: nanosecondsToMilliseconds(duration),
+        isError,
+        isPartial,
+        isCancelled,
+        level: event.level,
+        properties,
+      },
+      children: [],
+    };
+
+    spanDetailedSummaryMap.set(event.spanId, spanDetailedSummary);
+  }
+
+  for (const spanSummary of spanDetailedSummaryMap.values()) {
+    if (spanSummary.parentId) {
+      const parent = spanDetailedSummaryMap.get(spanSummary.parentId);
+      if (parent) {
+        parent.children.push(spanSummary);
+      }
+    }
+  }
+
+  const rootSpan = spanDetailedSummaryMap.get(resolvedRootSpanId);
+
+  if (!rootSpan) {
+    return;
+  }
+
+  return {
+    traceId,
+    rootSpan,
   };
 }
 
